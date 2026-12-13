@@ -70,14 +70,16 @@ func watchSourceDownloadProgress(cancel context.CancelCauseFunc, idleTimeout tim
 		}
 	}()
 
-	return func() {
+	markProgress := func() {
 		lastProgress.Store(time.Now().UnixNano())
-	}, func() {
+	}
+	stopProgressWatchdog := func() {
 		stopOnce.Do(func() {
 			close(stop)
 			<-done
 		})
 	}
+	return markProgress, stopProgressWatchdog
 }
 
 type DownloadStepExecutor struct {

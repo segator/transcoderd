@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.17.1](https://github.com/segator/transcoderd/compare/v2.17.0...v2.17.1) (2026-12-13)
+
+
+### 🐛 Bug Fixes
+
+* **worker:** abort stalled source downloads ([#247](https://github.com/segator/transcoderd/issues/247)) ([9994522](https://github.com/segator/transcoderd/commit/999452213cf0eb0df5f0365df1176ae1b93db893))
+
+
+### 🔧 Miscellaneous Chores
+
+* **deps:** bump github.com/coreos/go-oidc/v3 from 3.21.0 to 3.22.0 ([#243](https://github.com/segator/transcoderd/issues/243)) ([cb1499e](https://github.com/segator/transcoderd/commit/cb1499e9720ace1dcaa7f5ba5f65f186b8ff0b97))
+* **deps:** bump github.com/jedib0t/go-pretty/v6 from 6.9.2 to 6.9.3 ([#242](https://github.com/segator/transcoderd/issues/242)) ([706bc46](https://github.com/segator/transcoderd/commit/706bc46161900d3486ecd167b1c5d43c81272d3f))
+* **deps:** bump github.com/jedib0t/go-pretty/v6 from 6.9.3 to 6.9.4 ([#244](https://github.com/segator/transcoderd/issues/244)) ([e42d432](https://github.com/segator/transcoderd/commit/e42d4321b2f0687538bc0dc7342840fbd460c2c0))
+* **deps:** bump github.com/jedib0t/go-pretty/v6 from 6.9.4 to 6.9.5 ([#246](https://github.com/segator/transcoderd/issues/246)) ([cbfdf44](https://github.com/segator/transcoderd/commit/cbfdf44eee29954b23a98a2fa93ce97ff3777e3c))
+* **deps:** bump golang.org/x/sys from 0.50.0 to 0.51.0 ([#245](https://github.com/segator/transcoderd/issues/245)) ([ebf457e](https://github.com/segator/transcoderd/commit/ebf457e1b7fa4ca24b2c33e6c2c978b88ea3042e))
+
 ## [2.17.0](https://github.com/segator/transcoderd/compare/v2.16.0...v2.17.0) (2026-11-23)
 
 

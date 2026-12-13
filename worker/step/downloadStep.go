@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"transcoder/model"
 	"transcoder/worker/console"
@@ -25,10 +27,58 @@ import (
 )
 
 var errJobNotFound = errors.New("job Not found")
+var errSourceDownloadIdleTimeout = errors.New("source download made no progress")
 var errRepeatedIncompleteDownload = errors.New("repeated incomplete source downloads; check source storage, local storage, and network before retrying")
 var errRepeatedVerificationFailure = errors.New("repeated source download verification failures; check source storage, local storage, and network before retrying")
 
 const maxSourceDownloadFailures = 3
+const sourceDownloadIdleTimeout = 2 * time.Minute
+
+type sourceDownloadProgressReader struct {
+	reader   io.Reader
+	progress func()
+}
+
+func (r sourceDownloadProgressReader) Read(p []byte) (int, error) {
+	n, err := r.reader.Read(p)
+	if n > 0 {
+		r.progress()
+	}
+	return n, err
+}
+
+func watchSourceDownloadProgress(cancel context.CancelCauseFunc, idleTimeout time.Duration) (func(), func()) {
+	var lastProgress atomic.Int64
+	lastProgress.Store(time.Now().UnixNano())
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	var stopOnce sync.Once
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				if time.Since(time.Unix(0, lastProgress.Load())) >= idleTimeout {
+					cancel(errSourceDownloadIdleTimeout)
+					return
+				}
+			}
+		}
+	}()
+
+	return func() {
+		lastProgress.Store(time.Now().UnixNano())
+	}, func() {
+		stopOnce.Do(func() {
+			close(stop)
+			<-done
+		})
+	}
+}
 
 type DownloadStepExecutor struct {
 	workerName    string
@@ -94,7 +144,12 @@ func (d *DownloadStepExecutor) downloadSource(ctx context.Context, tracker Track
 	for {
 		err = retry.Do(func() error {
 			tracker.UpdateValue(0)
-			req, err := http.NewRequestWithContext(ctx, "GET", d.GetDownloadURL(jobContext.JobId), nil)
+			attemptCtx, cancelAttempt := context.WithCancelCause(ctx)
+			defer cancelAttempt(nil)
+			markProgress, stopProgressWatchdog := watchSourceDownloadProgress(cancelAttempt, sourceDownloadIdleTimeout)
+			defer stopProgressWatchdog()
+
+			req, err := http.NewRequestWithContext(attemptCtx, "GET", d.GetDownloadURL(jobContext.JobId), nil)
 			if err != nil {
 				return err
 			}
@@ -102,8 +157,12 @@ func (d *DownloadStepExecutor) downloadSource(ctx context.Context, tracker Track
 			req.Header.Set("X-TranscoderD-Assignment", strconv.Itoa(jobContext.EventId))
 			resp, err := http.DefaultClient.Do(req)
 			if err != nil {
+				if errors.Is(context.Cause(attemptCtx), errSourceDownloadIdleTimeout) {
+					return recordStalledSourceDownload(&incompleteAttempts)
+				}
 				return err
 			}
+			markProgress()
 			defer resp.Body.Close()
 			if resp.StatusCode == http.StatusConflict && resp.Header.Get("X-TranscoderD-Error") == "assignment-expired" {
 				return serverclient.ErrAssignmentExpired
@@ -149,8 +208,11 @@ func (d *DownloadStepExecutor) downloadSource(ctx context.Context, tracker Track
 			defer downloadFile.Close()
 
 			reader := NewProgressTrackStream(tracker, resp.Body)
-
-			fileSize, err = io.Copy(downloadFile, reader)
+			fileSize, err = io.Copy(downloadFile, sourceDownloadProgressReader{reader: reader, progress: markProgress})
+			stopProgressWatchdog()
+			if errors.Is(context.Cause(attemptCtx), errSourceDownloadIdleTimeout) {
+				return recordStalledSourceDownload(&incompleteAttempts)
+			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -214,6 +276,14 @@ func (d *DownloadStepExecutor) downloadSource(ctx context.Context, tracker Track
 		Checksum:     sourceChecksum,
 		Size:         fileSize,
 	}, nil
+}
+
+func recordStalledSourceDownload(incompleteAttempts *int) error {
+	(*incompleteAttempts)++
+	if *incompleteAttempts >= maxSourceDownloadFailures {
+		return fmt.Errorf("%w: no source data progress for %s on attempt %d", errRepeatedIncompleteDownload, sourceDownloadIdleTimeout, *incompleteAttempts)
+	}
+	return fmt.Errorf("%w after %s", errSourceDownloadIdleTimeout, sourceDownloadIdleTimeout)
 }
 
 func (d *DownloadStepExecutor) getChecksum(ctx context.Context, jobContext *job.Context, logger console.LeveledLogger) (string, error) {

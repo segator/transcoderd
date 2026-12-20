@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.17.2](https://github.com/segator/transcoderd/compare/v2.17.1...v2.17.2) (2026-12-20)
+
+
+### 🐛 Bug Fixes
+
+* **worker:** resize activity list with window ([#250](https://github.com/segator/transcoderd/issues/250)) ([937ce82](https://github.com/segator/transcoderd/commit/937ce82c8b366ba6820a55a89da3ae20e340b632))
+
+
+### 🔧 Miscellaneous Chores
+
+* **deps:** bump github.com/jedib0t/go-pretty/v6 from 6.9.5 to 6.9.6 ([#249](https://github.com/segator/transcoderd/issues/249)) ([a602ac7](https://github.com/segator/transcoderd/commit/a602ac7110a460a35ccf41582ae9948723cf0850))
+
 ## [2.17.1](https://github.com/segator/transcoderd/compare/v2.17.0...v2.17.1) (2026-12-13)
 
 

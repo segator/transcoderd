@@ -27,6 +27,8 @@ The worker previously panicked when FFprobe reported a frame-rate ratio with a z
 
 These observations are not normative requirements. They need separate fixes or explicit product decisions, each with a regression test:
 
+- The download route used URL path escaping inside an RFC 5987 `Content-Disposition` parameter, allowing valid source names containing MIME separators to produce an unparsable response. The `fix-download-filename-encoding` change replaces this with MIME parameter formatting and adds a regression test.
+
 - `CancelJob` appends `Job/canceled` for assigned or started jobs, then returns an unknown-state error. The API can answer HTTP 500 despite recording cancellation. Queued jobs are not canceled through that route.
 - Download, checksum, and upload routes do not use the bearer middleware used by the four control routes. Download and upload check `workerName` against the assignment; checksum only looks up the UUID and a published checksum.
 - An invalid upload returns HTTP 400, but deferred stream close still renames the `.upload` file to the destination. Cleanup can remove the previous destination. The old file is not guaranteed to be preserved.

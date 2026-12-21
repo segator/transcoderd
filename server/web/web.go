@@ -6,8 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -398,7 +398,7 @@ func (s *Server) download(writer http.ResponseWriter, request *http.Request) {
 	defer func() { _ = downloadStream.Close(complete) }()
 
 	writer.Header().Set("Content-Length", strconv.FormatInt(downloadStream.Size(), 10))
-	writer.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", url.PathEscape(downloadStream.Name())))
+	writer.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": downloadStream.Name()}))
 	writer.WriteHeader(http.StatusOK)
 	b := make([]byte, 131072)
 	var sent int64

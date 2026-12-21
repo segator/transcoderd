@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"mime"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -143,5 +144,26 @@ func TestCompleteDownloadPublishesChecksum(t *testing.T) {
 				t.Errorf("checksum = %q, error = %v", got, err)
 			}
 		})
+	}
+}
+
+func TestDownloadEncodesSpecialFilename(t *testing.T) {
+	const filename = "film; 100% + #.mkv"
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, filename), []byte("source"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	api, _, _, job := downloadFixture(t, root, filename)
+	result := httptest.NewRecorder()
+	downloadRequest(api, job.Id, result)
+	if result.Code != http.StatusOK {
+		t.Fatalf("download status = %d, want 200", result.Code)
+	}
+	_, params, err := mime.ParseMediaType(result.Header().Get("Content-Disposition"))
+	if err != nil {
+		t.Fatalf("parse Content-Disposition %q: %v", result.Header().Get("Content-Disposition"), err)
+	}
+	if got := params["filename"]; got != filename {
+		t.Errorf("download filename = %q, want %q", got, filename)
 	}
 }

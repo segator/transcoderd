@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.17.3](https://github.com/segator/transcoderd/compare/v2.17.2...v2.17.3) (2026-12-21)
+
+
+### 🐛 Bug Fixes
+
+* **media-transfer:** encode download filenames safely ([#252](https://github.com/segator/transcoderd/issues/252)) ([f47afe5](https://github.com/segator/transcoderd/commit/f47afe528a794edef91e14008ce5c48519ec9f5e))
+
 ## [2.17.2](https://github.com/segator/transcoderd/compare/v2.17.1...v2.17.2) (2026-12-20)
 
 

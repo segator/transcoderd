@@ -21,31 +21,47 @@ The server SHALL requeue an assigned or started job whose last job event is olde
 - **THEN** the server appends `Job/canceled` followed by `Job/queued`
 
 ### Requirement: Classified failure retry
-The server SHALL requeue failed jobs only for an explicit recoverable cause, including transient network and RAM/VRAM allocation failures. Generic codec-probe warnings, encoder-parameter hints and source stream listings SHALL NOT alone qualify. Deterministic invalid subtitle or color failures SHALL take precedence over incidental warnings. After more than ten `Job/failed` events, it SHALL cancel a recoverable job rather than retry it again.
+The server SHALL automatically requeue failed jobs only for an explicit recoverable cause after the required delay and within the failure limit. `server.scheduler.failedJobMaxRetries` SHALL default to `2`, accept nonnegative integers, and disable automatic failed-job retries at `0`. Negative values SHALL fail server startup. Each automatic `Job/queued` event SHALL record the classified cause and the retry number against the configured limit.
 
 #### Scenario: Recoverable failure
-- **WHEN** a failed job has a classified recoverable cause and has not exceeded the failure limit
-- **THEN** it receives a new `Job/queued` event
+- **WHEN** a job is still failed for a classified recoverable cause, its cumulative number of `Job/failed` events is at most the positive configured limit, and its retry delay has elapsed
+- **THEN** the next maintenance pass appends one `Job/queued` event for the same job with the classified cause and the retry number given by the failure count
+
+#### Scenario: Delay before retry
+- **WHEN** a recoverable failure is within the configured limit
+- **THEN** it remains failed until at least five minutes after the latest `Job/failed` event for the first failure, ten minutes for the second, and twice the previous delay for each subsequent failure up to one hour
+
+#### Scenario: History survives restart and upgrade
+- **WHEN** maintenance evaluates a previously failed job after a server restart or upgrade
+- **THEN** it uses the job's existing `Job/failed` history and the latest failure timestamp to determine whether the job is due and within the limit
 
 #### Scenario: Excessive failures
-- **WHEN** a recoverable job has more than ten failed job events
-- **THEN** it receives `Job/canceled` with the too-many-attempts reason
+- **WHEN** a failed job has more `Job/failed` events than the configured positive limit
+- **THEN** the job remains failed with its last failure message and is eligible for the existing explicit retry action
+
+#### Scenario: Automatic failed-job retries disabled
+- **WHEN** `server.scheduler.failedJobMaxRetries` is `0`
+- **THEN** failed-job maintenance leaves failed jobs in place and the existing explicit retry action remains available
+
+#### Scenario: Explicit retry during delay or after exhaustion
+- **WHEN** an operator explicitly retries a failed job during backoff or after the limit is reached
+- **THEN** the normal explicit retry path can queue it immediately and preserves the existing failure history
 
 #### Scenario: Unclassified failure
-- **WHEN** the failure message is not classified as recoverable
-- **THEN** maintenance does not automatically requeue the job
+- **WHEN** the failure message is unclassified, including a native crash code without a recoverable diagnostic
+- **THEN** maintenance leaves the job failed
 
 #### Scenario: Incidental codec warning
-- **WHEN** a failed encode log contains a codec-probe warning or generic encoder-parameter hint without an explicit transient cause
-- **THEN** maintenance does not requeue it based on that warning
+- **WHEN** a failed encode log contains a codec-probe warning, generic encoder-parameter hint or source stream listing without an explicit recoverable cause
+- **THEN** maintenance leaves the job failed
 
 #### Scenario: Deterministic subtitle or color error
-- **WHEN** an unsupported subtitle, invalid subtitle input or invalid color configuration causes failure alongside probe warnings
-- **THEN** maintenance retains the failure rather than blindly repeating it
+- **WHEN** an unsupported subtitle, invalid subtitle input or invalid color configuration causes failure alongside a recoverable-looking diagnostic
+- **THEN** maintenance leaves the job failed
 
 #### Scenario: Resource allocation failure
-- **WHEN** encoding explicitly fails to allocate RAM or VRAM without a deterministic input failure
-- **THEN** maintenance can requeue it within the existing failure limit
+- **WHEN** encoding explicitly fails to allocate RAM or VRAM without a deterministic input failure, including when the diagnostic accompanies a native crash code
+- **THEN** maintenance treats the allocation failure as recoverable under the configured limit and delay
 
 ### Requirement: Stale progress cleanup
 The server SHALL inspect progress entries approximately every minute and delete those whose last update is older than 24 hours.

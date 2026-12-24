@@ -32,6 +32,7 @@ func init() {
 
 	pflag.Duration("server.scheduler.scheduleTime", time.Minute*5, "Execute the scheduling loop every X seconds")
 	pflag.Duration("server.scheduler.jobTimeout", time.Hour*24, "Requeue jobs that are running for more than X minutes")
+	pflag.Int("server.scheduler.failedJobMaxRetries", scheduler.DefaultFailedJobMaxRetries, "Maximum automatic retries per failed job (0 disables them)")
 	pflag.String("server.scheduler.sourcePath", "/data/current", "Download path")
 	pflag.Int64("server.scheduler.minFileSize", 1e+8, "Min File Size")
 	pflag.String("server.database.Driver", "postgres", "DB Driver")
@@ -87,14 +88,12 @@ func applicationRun(wg *sync.WaitGroup, ctx context.Context, updater *update.Upd
 	if err != nil {
 		log.Panic(err)
 	}
-	err = repo.Initialize(ctx)
-	if err != nil {
-		log.Panic(err)
-	}
-
 	// Scheduler
 	sch, err := scheduler.NewScheduler(opts.Server.Scheduler, repo)
 	if err != nil {
+		log.Panic(err)
+	}
+	if err := repo.Initialize(ctx); err != nil {
 		log.Panic(err)
 	}
 	sch.Run(wg, ctx)

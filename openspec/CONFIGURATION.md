@@ -24,6 +24,7 @@ Durations such as `5m` and `24h` are parsed as Go durations. `worker.verifyDelta
 | `server.scheduler.sourcePath` | `/data/current` | Absolute root containing source files and receiving encoded targets. |
 | `server.scheduler.scheduleTime` | `5m` | Job-maintenance interval. |
 | `server.scheduler.jobTimeout` | `24h` | Age threshold for rescheduling assigned or started jobs. |
+| `server.scheduler.failedJobMaxRetries` | `2` | Maximum automatic retries of failed jobs. Set `0` to disable them. Negative values fail startup. |
 | `server.scheduler.minFileSize` | `100000000` | Minimum source size in bytes. |
 | `server.scheduler.deleteOnComplete` | `false` when omitted | Delete the original after successful completion processing. This field is configured through YAML; no flag is registered. |
 | `server.database.driver` | `postgres` | SQL driver. |
@@ -34,6 +35,8 @@ Durations such as `5m` and `24h` are parsed as Go durations. `worker.verifyDelta
 | `server.database.scheme` | `server` | PostgreSQL database name. |
 
 Job, event, and worker-settings control routes check `Authorization: Bearer <web.token>`. The media routes do not use that middleware; see `BASELINE.md`. The independent frontend serves `/dashboard/` and forwards dashboard API calls to the server. The API uses `web.dashboardToken`, not `web.token`. Its browser session lasts 12 hours; logout or a server restart revokes it. See [dashboard operations](../docs/dashboard.md) for configuration, metric definitions, and worker rollout.
+
+Configure the retry limit via `--server.scheduler.failedJobMaxRetries=0` or the nested YAML key `server.scheduler.failedJobMaxRetries`. The scheduler counts earlier `Job/failed` events after an upgrade or restart, including failures from manual attempts. A classified failure is eligible on the first maintenance pass after its minimum wait. The wait starts at 5 minutes, doubles for each subsequent failure, and caps at 1 hour. Jobs past the limit stay failed and can still be retried manually. Automatic queue events record the reason and retry number.
 
 ### Example server YAML
 

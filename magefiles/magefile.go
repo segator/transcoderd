@@ -349,6 +349,10 @@ func (Test) Integration(ctx context.Context) error {
 			"go", "test", "-tags=integration", "-v", "-timeout", "5m",
 			"-run", "TestServerWorkerIntegration", "./integration/...",
 		}).
+		WithExec([]string{
+			"go", "test", "-tags=integration", "-v", "-timeout", "5m",
+			"-run", "TestConcurrentFailedJobRetryPostgres", "./server/scheduler",
+		}).
 		Sync(ctx)
 	return err
 }

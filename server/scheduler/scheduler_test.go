@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"transcoder/model"
 	"transcoder/server/repository"
@@ -354,7 +357,7 @@ func TestLinkOutputAvoidsSourcePath(t *testing.T) {
 	}
 }
 
-func TestVerifyFailureMessage(t *testing.T) {
+func TestClassifyFailureMessage(t *testing.T) {
 	tests := []struct {
 		name    string
 		message string
@@ -503,57 +506,128 @@ func TestVerifyFailureMessage(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := verifyFailureMessage(tt.message)
+			got := classifyFailureMessage(tt.message) != ""
 			if got != tt.want {
-				t.Errorf("verifyFailureMessage(%q) = %v, want %v", tt.message, got, tt.want)
+				t.Errorf("classifyFailureMessage(%q) classified = %v, want %v", tt.message, got, tt.want)
 			}
 		})
 	}
 }
 
-func TestVerifyFailureMessageUsesCauseInsteadOfProbeWarnings(t *testing.T) {
+const svtAllocationFailure = "exit status 0xc0000005\nSvtMalloc[fatal]: allocate memory failed\nfailed to allocate output packet\ncannot allocate memory"
+
+func TestClassifyFailureMessageUsesCauseInsteadOfProbeWarnings(t *testing.T) {
 	probeWarning := "Could not find codec parameters for stream 5 (Subtitle: hdmv_pgs_subtitle): unspecified size\n"
 	encoderHint := "Error while opening encoder - maybe incorrect parameters such as bit_rate, rate, width or height.\n"
 	tests := []struct {
 		name, message string
-		want          bool
+		want          string
 	}{
-		{"probe warning alone", probeWarning, false},
-		{"generic encoder hint", encoderHint, false},
-		{"unsupported EIA608 with source listing", "Subtitle: mov_text\nSubtitle codec eia_608 is not supported.\n" + probeWarning, false},
-		{"invalid matrix", encoderHint + "Identity matrix (matrix_coefficient = 0) may be used only with 4:4:4 color format.", false},
-		{"invalid NVENC colors", encoderHint + "InitializeEncoder failed: invalid param (8): invalid color configuration.", false},
-		{"invalid extracted SRT", probeWarning + "Unknown/unsupported AVCodecID S_TEXT/WEBVTT.\nError opening input files: Invalid data found when processing input", false},
-		{"invalid validated SRT", "invalid converted subtitle: expected 85 cues, got empty output", false},
-		{"SVT RAM failure", probeWarning + "SvtMalloc[fatal]: allocate memory failed", true},
-		{"SVT output allocation", "Failed to allocate output packet.", true},
-		{"NVENC VRAM failure", encoderHint + "Failed locking bitstream buffer: out of memory (10)", true},
-		{"RAM failure with invalid input", "Cannot allocate memory\ninvalid color configuration", false},
-		{"network reset", "read: connection reset by peer", true},
-		{"size guard", probeWarning + "source File size 10 bytes is less than encoded 20 bytes", false},
-		{"new duration guard", "source video duration 5000 differs from encoded video duration 2000", false},
-		{"native access violation", "exit status 0xc0000005: stder:" + probeWarning, false},
-		{"GPU runtime missing", encoderHint + "Cannot load libnvidia-encode.so.1", false},
+		{"probe warning alone", probeWarning, ""},
+		{"generic encoder hint", encoderHint, ""},
+		{"unsupported EIA608 with source listing", "Subtitle: mov_text\nSubtitle codec eia_608 is not supported.\n" + probeWarning, ""},
+		{"invalid matrix", encoderHint + "Identity matrix (matrix_coefficient = 0) may be used only with 4:4:4 color format.", ""},
+		{"invalid NVENC colors", encoderHint + "InitializeEncoder failed: invalid param (8): invalid color configuration.", ""},
+		{"invalid extracted SRT", probeWarning + "Unknown/unsupported AVCodecID S_TEXT/WEBVTT.\nError opening input files: Invalid data found when processing input", ""},
+		{"invalid validated SRT", "invalid converted subtitle: expected 85 cues, got empty output", ""},
+		{"SVT RAM failure", probeWarning + "SvtMalloc[fatal]: allocate memory failed", "memory allocation failure"},
+		{"SVT output allocation", "Failed to allocate output packet.", "memory allocation failure"},
+		{"SVT allocation failure with access violation", svtAllocationFailure, "memory allocation failure"},
+		{"NVENC VRAM failure", encoderHint + "Failed locking bitstream buffer: out of memory (10)", "memory allocation failure"},
+		{"RAM failure with invalid input", "Cannot allocate memory\ninvalid color configuration", ""},
+		{"network reset", "read: connection reset by peer", "network failure"},
+		{"size guard", probeWarning + "source File size 10 bytes is less than encoded 20 bytes", ""},
+		{"new duration guard", "source video duration 5000 differs from encoded video duration 2000", ""},
+		{"native access violation", "exit status 0xc0000005: stder:" + probeWarning, ""},
+		{"GPU runtime missing", encoderHint + "Cannot load libnvidia-encode.so.1", ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := verifyFailureMessage(tt.message); got != tt.want {
-				t.Errorf("verifyFailureMessage() = %v, want %v", got, tt.want)
+			if got := classifyFailureMessage(tt.message); got != tt.want {
+				t.Errorf("classifyFailureMessage() = %q, want %q", got, tt.want)
 			}
 		})
 	}
 }
 
-func TestFailedMaintenanceRetriesResourcesWithinExistingLimit(t *testing.T) {
+func TestNewSchedulerValidatesFailedJobMaxRetries(t *testing.T) {
+	for _, limit := range []int{DefaultFailedJobMaxRetries, 0, 4, -1} {
+		_, err := NewScheduler(&Config{FailedJobMaxRetries: limit}, repository.NewInMemoryRepository())
+		if (err != nil) != (limit < 0) {
+			t.Errorf("NewScheduler() with retry limit %d returned error %v", limit, err)
+		}
+	}
+}
+
+func TestFailedJobRetryDelay(t *testing.T) {
+	for _, tt := range []struct {
+		failures int
+		want     time.Duration
+	}{
+		{1, 5 * time.Minute}, {2, 10 * time.Minute}, {3, 20 * time.Minute},
+		{4, 40 * time.Minute}, {5, time.Hour}, {math.MaxInt, time.Hour},
+	} {
+		if got := failedJobRetryDelay(tt.failures); got != tt.want {
+			t.Errorf("failedJobRetryDelay(%d) = %v, want %v", tt.failures, got, tt.want)
+		}
+	}
+}
+
+func TestFailedMaintenanceRetriesSVTAllocationFailure(t *testing.T) {
+	repo := repository.NewInMemoryRepository()
+	job := &model.Job{Id: uuid.New(), SourcePath: "movie.mkv", TargetPath: "encoded.mkv"}
+	if err := repo.AddJob(t.Context(), job); err != nil {
+		t.Fatal(err)
+	}
+	failedAt := time.Now().Add(-time.Hour)
+	for i, delay := range []time.Duration{5 * time.Minute, 10 * time.Minute, time.Hour} {
+		failure := job.AddEventComplete(model.JobNotification, model.FailedNotificationStatus, svtAllocationFailure)
+		failure.EventTime = failedAt
+		if err := repo.AddNewTaskEvent(t.Context(), failure); err != nil {
+			t.Fatal(err)
+		}
+		// A new scheduler must use the existing failure timestamp and count.
+		r := &RuntimeScheduler{config: &Config{FailedJobMaxRetries: DefaultFailedJobMaxRetries}, repo: repo}
+		due := failedAt.Add(delay)
+		if err := r.failedJobMaintenance(t.Context(), due.Add(-time.Nanosecond)); err != nil {
+			t.Fatal(err)
+		}
+		job = getRetryTestJob(t, repo, job.Id)
+		if latest := job.Events.GetLatestPerNotificationType(model.JobNotification); latest.EventID != failure.EventID {
+			t.Fatalf("premature retry after failure %d: %+v", i+1, latest)
+		}
+		for range 2 {
+			if err := r.failedJobMaintenance(t.Context(), due); err != nil {
+				t.Fatal(err)
+			}
+		}
+		job = getRetryTestJob(t, repo, job.Id)
+		latest := job.Events.GetLatestPerNotificationType(model.JobNotification)
+		if i >= DefaultFailedJobMaxRetries {
+			if latest.Status != model.FailedNotificationStatus || latest.Message != svtAllocationFailure || latest.EventID != failure.EventID {
+				t.Fatalf("exhausted job lost its failed status or diagnostic: %+v", latest)
+			}
+			continue
+		}
+		want := fmt.Sprintf("Automatic retry %d/%d after memory allocation failure", i+1, DefaultFailedJobMaxRetries)
+		if latest.Status != model.QueuedNotificationStatus || latest.Message != want || latest.EventID != failure.EventID+1 {
+			t.Fatalf("retry after failure %d = %+v, want one queued event with %q", i+1, latest, want)
+		}
+		failedAt = due.Add(time.Minute)
+	}
+}
+
+func TestManualFailedJobRetry(t *testing.T) {
 	tests := []struct {
 		name, message string
+		limit         int
 		failures      int
-		want          model.NotificationStatus
+		elapsed       time.Duration
 	}{
-		{"RAM retry", "Cannot allocate memory", 1, model.QueuedNotificationStatus},
-		{"VRAM at limit", "Failed locking bitstream buffer: out of memory (10)", 10, model.QueuedNotificationStatus},
-		{"VRAM above limit", "Failed locking bitstream buffer: out of memory (10)", 11, model.CanceledNotificationStatus},
-		{"permanent codec error", "Could not find codec parameters for stream\nSubtitle codec eia_608 is not supported", 1, model.FailedNotificationStatus},
+		{"disabled", svtAllocationFailure, 0, 1, time.Hour},
+		{"during backoff", svtAllocationFailure, 2, 1, time.Minute},
+		{"exhausted override", svtAllocationFailure, 1, 2, time.Hour},
+		{"unclassified", "exit status 0xc0000005", 2, 1, time.Hour},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -562,25 +636,65 @@ func TestFailedMaintenanceRetriesResourcesWithinExistingLimit(t *testing.T) {
 			if err := repo.AddJob(t.Context(), j); err != nil {
 				t.Fatal(err)
 			}
-			for i := 0; i < tt.failures; i++ {
-				if err := repo.AddNewTaskEvent(t.Context(), j.AddEventComplete(model.JobNotification, model.FailedNotificationStatus, tt.message)); err != nil {
+			now := time.Now()
+			for range tt.failures {
+				event := j.AddEventComplete(model.JobNotification, model.FailedNotificationStatus, tt.message)
+				event.EventTime = now.Add(-tt.elapsed)
+				if err := repo.AddNewTaskEvent(t.Context(), event); err != nil {
 					t.Fatal(err)
 				}
 			}
-			r := &RuntimeScheduler{repo: repo}
-			if err := r.failedJobMaintenance(t.Context()); err != nil {
+			r := &RuntimeScheduler{config: &Config{FailedJobMaxRetries: tt.limit}, repo: repo}
+			if err := r.failedJobMaintenance(t.Context(), now); err != nil {
 				t.Fatal(err)
 			}
-			got, err := repo.GetJob(t.Context(), j.Id.String())
-			if err != nil {
+			got := getRetryTestJob(t, repo, j.Id)
+			if latest := got.Events.GetLatestPerNotificationType(model.JobNotification); latest.Status != model.FailedNotificationStatus || latest.Message != tt.message {
+				t.Fatalf("failed job status or message changed: %+v", latest)
+			}
+			if _, err := r.scheduleJobRequest(t.Context(), &model.JobRequest{SourcePath: j.SourcePath, TargetPath: j.TargetPath, ForceFailed: true}); err != nil {
 				t.Fatal(err)
 			}
+			got = getRetryTestJob(t, repo, j.Id)
 			latest := got.Events.GetLatestPerNotificationType(model.JobNotification)
-			if latest.Status != tt.want {
-				t.Errorf("failedJobMaintenance() status = %v, want %v", latest.Status, tt.want)
+			if latest.Status != model.QueuedNotificationStatus || latest.Message != "" {
+				t.Fatalf("manual retry did not queue the job: %+v", latest)
+			}
+			if failures := got.Events.FilterBy(model.JobNotification, model.FailedNotificationStatus); len(failures) != tt.failures {
+				t.Errorf("failure count after manual retry = %d, want %d", len(failures), tt.failures)
 			}
 		})
 	}
+}
+
+func TestAssignmentTimeoutWithFailedJobRetriesDisabled(t *testing.T) {
+	repo := repository.NewInMemoryRepository()
+	r := &RuntimeScheduler{config: &Config{SourcePath: t.TempDir(), JobTimeout: time.Hour}, repo: repo}
+	job := &model.Job{Id: uuid.New(), SourcePath: "movie.mkv", TargetPath: "encoded.mkv"}
+	if err := repo.AddJob(t.Context(), job); err != nil {
+		t.Fatal(err)
+	}
+	assigned := job.AddEvent(model.JobNotification, model.AssignedNotificationStatus)
+	assigned.EventTime = time.Now().Add(-2 * time.Hour)
+	if err := repo.AddNewTaskEvent(t.Context(), assigned); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.jobMaintenance(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	got := getRetryTestJob(t, repo, job.Id)
+	if len(got.Events) != 3 || got.Events[1].Status != model.CanceledNotificationStatus || got.Events[2].Status != model.QueuedNotificationStatus {
+		t.Fatalf("timeout maintenance did not cancel and requeue the assignment: %+v", got.Events)
+	}
+}
+
+func getRetryTestJob(t *testing.T, repo repository.Repository, id uuid.UUID) *model.Job {
+	t.Helper()
+	job, err := repo.GetJob(t.Context(), id.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return job
 }
 
 func TestFormatTargetName(t *testing.T) {

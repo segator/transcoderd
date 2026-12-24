@@ -13,6 +13,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
 	"transcoder/helper"
 	"transcoder/model"
 	"transcoder/server/repository"
@@ -21,6 +22,8 @@ import (
 	"github.com/google/uuid"
 	log "github.com/sirupsen/logrus"
 )
+
+const DefaultFailedJobMaxRetries = 2
 
 var (
 	videoCodecNameEx = regexp.MustCompile(`(?i)(^|[^a-z0-9])(x264|h264|x265|h265|hevc|av1|vp8|vp9|mpeg-4|mpeg-1|mpeg-2|mpeg|xvid|divx|vc-1|wmv3|mp43)([^a-z0-9]|$)`)
@@ -52,6 +55,7 @@ type Scheduler interface {
 type Config struct {
 	ScheduleTime           time.Duration `mapstructure:"scheduleTime"`
 	JobTimeout             time.Duration `mapstructure:"jobTimeout"`
+	FailedJobMaxRetries    int           `mapstructure:"failedJobMaxRetries"`
 	SourcePath             string        `mapstructure:"sourcePath"`
 	DeleteSourceOnComplete bool          `mapstructure:"deleteOnComplete"`
 	MinFileSize            int64         `mapstructure:"minFileSize"`
@@ -370,6 +374,9 @@ func (r *RuntimeScheduler) cleanupLegacyCompletion(ctx context.Context, id strin
 }
 
 func NewScheduler(config *Config, repo repository.Repository) (*RuntimeScheduler, error) {
+	if config.FailedJobMaxRetries < 0 {
+		return nil, fmt.Errorf("server.scheduler.failedJobMaxRetries must be nonnegative, got %d", config.FailedJobMaxRetries)
+	}
 	runtimeScheduler := &RuntimeScheduler{
 		config:          config,
 		repo:            repo,
@@ -867,7 +874,7 @@ func (r *RuntimeScheduler) jobMaintenance(ctx context.Context) error {
 	if err := r.queuedJobMaintenance(ctx); err != nil {
 		return err
 	}
-	if err := r.failedJobMaintenance(ctx); err != nil {
+	if err := r.failedJobMaintenance(ctx, time.Now()); err != nil {
 		return err
 	}
 	return r.assignedJobMaintenance(ctx)
@@ -893,37 +900,67 @@ func (r *RuntimeScheduler) queuedJobMaintenance(ctx context.Context) error {
 	return nil
 }
 
-func (r *RuntimeScheduler) failedJobMaintenance(ctx context.Context) error {
+func (r *RuntimeScheduler) failedJobMaintenance(ctx context.Context, now time.Time) error {
+	maxRetries := r.config.FailedJobMaxRetries
+	if maxRetries == 0 {
+		return nil
+	}
+
 	failedJobs, err := r.repo.GetJobsByStatus(ctx, model.JobNotification, model.FailedNotificationStatus)
 	if err != nil {
 		return err
 	}
 	for _, failedJob := range failedJobs {
-		if !verifyFailureMessage(failedJob.StatusMessage) {
+		if _, cause := failedJobRetry(failedJob, maxRetries, now); cause == "" {
 			continue
 		}
+		if err := r.queueFailedJobRetry(ctx, failedJob.Id.String(), maxRetries, now); err != nil {
+			return fmt.Errorf("requeue failed job %s: %w", failedJob.Id, err)
+		}
+	}
+	return nil
+}
 
-		failureJobEvents := failedJob.Events.FilterBy(model.JobNotification, model.FailedNotificationStatus)
-		if len(failureJobEvents) > 10 {
-			newEvent := failedJob.AddEventComplete(model.JobNotification, model.CanceledNotificationStatus, "Job canceled by system, because of too many failed attempts")
-			if err = r.repo.AddNewTaskEvent(ctx, newEvent); err != nil {
-				return err
+func (r *RuntimeScheduler) queueFailedJobRetry(ctx context.Context, id string, maxRetries int, now time.Time) error {
+	return r.repo.WithTransaction(ctx, func(ctx context.Context, tx repository.Repository) error {
+		if err := tx.LockJob(ctx, id); err != nil {
+			if errors.Is(err, repository.ErrElementNotFound) {
+				return nil
 			}
-			continue
+			return err
 		}
-
-		jobRequest := &model.JobRequest{
-			SourcePath:  failedJob.SourcePath,
-			TargetPath:  failedJob.TargetPath,
-			ForceFailed: true,
-		}
-		_, err = r.scheduleJobRequest(ctx, jobRequest)
+		job, err := tx.GetJob(ctx, id)
 		if err != nil {
 			return err
 		}
+		retry, cause := failedJobRetry(job, maxRetries, now)
+		if cause == "" {
+			return nil
+		}
+		message := fmt.Sprintf("Automatic retry %d/%d after %s", retry, maxRetries, cause)
+		return tx.AddNewTaskEvent(ctx, job.AddEventComplete(model.JobNotification, model.QueuedNotificationStatus, message))
+	})
+}
 
+func failedJobRetry(job *model.Job, maxRetries int, now time.Time) (retry int, cause string) {
+	latest := job.Events.GetLatestPerNotificationType(model.JobNotification)
+	if latest == nil || latest.Status != model.FailedNotificationStatus {
+		return 0, ""
 	}
-	return nil
+	retry = len(job.Events.FilterBy(model.JobNotification, model.FailedNotificationStatus))
+	if retry > maxRetries || now.Before(latest.EventTime.Add(failedJobRetryDelay(retry))) {
+		return 0, ""
+	}
+	return retry, classifyFailureMessage(latest.Message)
+}
+
+func failedJobRetryDelay(failures int) time.Duration {
+	const maxDelay = time.Hour
+	delay := 5 * time.Minute
+	for i := 1; i < failures && delay < maxDelay; i++ {
+		delay = min(delay*2, maxDelay)
+	}
+	return delay
 }
 
 func (r *RuntimeScheduler) assignedJobMaintenance(ctx context.Context) error {
@@ -976,7 +1013,7 @@ func (r *RuntimeScheduler) updateJobByRequest(job *model.Job, jobRequest *model.
 	return eventsToAdd, nil
 }
 
-func verifyFailureMessage(message string) bool {
+func classifyFailureMessage(message string) string {
 	message = strings.ToLower(message)
 	// Causal input failures take precedence over incidental probe warnings and
 	// transient-looking text elsewhere in FFmpeg's complete diagnostic output.
@@ -990,26 +1027,36 @@ func verifyFailureMessage(message string) bool {
 		"probably corrupt input", "scale/rate is 0/0 which is invalid",
 	} {
 		if strings.Contains(message, permanent) {
-			return false
+			return ""
 		}
 	}
 	// A stream listing, an unsupported-codec warning or FFmpeg's generic
 	// encoder-parameter hint does not establish a recoverable cause.
-	for _, transient := range []string{
-		"ffmpeg made no video progress for 15 minutes on two attempts",
-		"disk quota exceeded", "no space left on device",
-		"download code 500", "dowload code 500", "checksum error on download source",
-		"received signal 15", "no such host", "server misbehaving", "i/o timeout",
-		"connection failed because connected host has failed to respond",
-		"connection refused", "connection reset by peer", "connection timed out",
-		"cannot allocate memory", "allocate memory failed", "failed to allocate output packet",
-		"out of memory", "cuda_error_out_of_memory",
+	for _, transient := range []struct {
+		cause    string
+		patterns []string
+	}{
+		{"memory allocation failure", []string{
+			"cannot allocate memory", "allocate memory failed", "failed to allocate output packet",
+			"out of memory", "cuda_error_out_of_memory",
+		}},
+		{"stalled encode", []string{"ffmpeg made no video progress for 15 minutes on two attempts"}},
+		{"insufficient disk space", []string{"disk quota exceeded", "no space left on device"}},
+		{"source download failure", []string{"download code 500", "dowload code 500", "checksum error on download source"}},
+		{"process termination", []string{"received signal 15"}},
+		{"network failure", []string{
+			"no such host", "server misbehaving", "i/o timeout",
+			"connection failed because connected host has failed to respond",
+			"connection refused", "connection reset by peer", "connection timed out",
+		}},
 	} {
-		if strings.Contains(message, transient) {
-			return true
+		for _, pattern := range transient.patterns {
+			if strings.Contains(message, pattern) {
+				return transient.cause
+			}
 		}
 	}
-	return false
+	return ""
 }
 
 func formatTargetName(path string) string {

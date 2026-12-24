@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.17.4](https://github.com/segator/transcoderd/compare/v2.17.3...v2.17.4) (2026-12-24)
+
+
+### 🐛 Bug Fixes
+
+* **scheduler:** bound automatic retries for failed jobs ([#255](https://github.com/segator/transcoderd/issues/255)) ([395a516](https://github.com/segator/transcoderd/commit/395a51648937a2d603c8f8c62000203c8d0bb9d1))
+
 ## [2.17.3](https://github.com/segator/transcoderd/compare/v2.17.2...v2.17.3) (2026-12-21)
 
 
